@@ -116,6 +116,17 @@ def fetch(url, tries=3):
     raise RuntimeError(f"не удалось открыть {url}: {last}")
 
 
+def fetch_bytes(url, limit=9_000_000):
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA, "Accept": "image/jpeg,image/png,image/*;q=0.8"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read(limit + 1)
+            return data if 1000 < len(data) <= limit else None
+    except Exception:  # noqa
+        return None
+
+
 def with_page(url, n):
     if n <= 1:
         return url
@@ -176,6 +187,26 @@ def load_rates(db):
         RATES.update(db.get("rates") or {})
 
 
+USD_RE = re.compile(r"(?:\$\s*(\d[\d\s.,]{2,9}\d)|(\d[\d\s.,]{2,9}\d)\s*(?:\$|usd|у\.?\s?е|дол))", re.I)
+
+
+def usd_in_text(o, approx):
+    """Ищет в тексте объявления цену в $, близкую к пересчитанной (±25%)."""
+    text = f'{o.get("title", "")}\n{o.get("description", "")}'
+    best = None
+    for m in USD_RE.finditer(text):
+        raw = (m.group(1) or m.group(2)).strip()
+        raw = re.sub(r"[.,]\d{1,2}$", "", raw)  # копейки/центы
+        try:
+            val = int(re.sub(r"\D", "", raw))
+        except ValueError:
+            continue
+        if 3000 <= val <= 3000000 and abs(val - approx) <= approx * 0.25:
+            if best is None or abs(val - approx) < abs(best - approx):
+                best = val
+    return best
+
+
 def price_usd(o):
     """Цена в долларах (гривны и евро переводятся по курсу НБУ)."""
     try:
@@ -186,7 +217,9 @@ def price_usd(o):
         return None
     cur = (o.get("currency") or "").upper()
     if cur in ("UAH", "ГРН"):
-        return round(v / RATES["USD"] / 100) * 100
+        approx = v / RATES["USD"]
+        exact = usd_in_text(o, approx)
+        return exact if exact else round(approx / 100) * 100
     if cur in ("EUR", "€"):
         return round(v * RATES["EUR"] / RATES["USD"] / 100) * 100
     return v
@@ -256,8 +289,12 @@ def parse_listing(src_code, url, page):
         if ad:
             d["title"] = ad.get("title") or ""
             d["description"] = strip_tags(ad.get("description") or "")
-            rp = ((ad.get("price") or {}).get("regularPrice") or {})
+            pr = ad.get("price") or {}
+            rp = pr.get("regularPrice") or {}
             d["price"], d["currency"] = rp.get("value"), rp.get("currencyCode") or rp.get("currencySymbol") or ""
+            dv = str(pr.get("displayValue") or "")
+            if "$" in dv and re.search(r"\d", dv):
+                d["price"], d["currency"] = re.sub(r"\D", "", dv), "USD"
             for ph in ad.get("photos") or []:
                 u = ph if isinstance(ph, str) else (ph.get("link") or ph.get("url") or "")
                 if u:
@@ -372,14 +409,30 @@ def find_links(page, pattern, base):
 # ------------------------------------------------------------ Telegram
 
 def tg(method, **params):
+    return _tg_send(method, json.dumps(params).encode(), "application/json")
+
+
+def tg_files(method, fields, files):
+    """Отправка с загрузкой файлов (фото), когда Telegram не может скачать их по ссылке."""
+    boundary = f"----kv{int(time.time() * 1000)}"
+    body = bytearray()
+    for k, v in fields.items():
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    for name, data in files.items():
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{name}.jpg"\r\n'
+                 f'Content-Type: image/jpeg\r\n\r\n').encode() + data + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    return _tg_send(method, bytes(body), f"multipart/form-data; boundary={boundary}")
+
+
+def _tg_send(method, body, ctype):
     token = os.environ.get("TG_TOKEN")
     if not token or DRY:
         log(f"  [telegram:{method}] (пропущено)")
         return {"ok": True}
     url = f"https://api.telegram.org/bot{token}/{method}"
-    body = json.dumps(params).encode()
     for _ in range(4):
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return json.loads(r.read())
@@ -427,18 +480,37 @@ def params_line(o):
     return ", ".join(parts)
 
 
+def send_photos(chat, urls):
+    urls = urls[:10]
+    if not urls:
+        return
+    # 1) скачиваем сами и загружаем в Telegram — так надёжнее всего
+    files = {}
+    for i, u in enumerate(urls):
+        data = fetch_bytes(u)
+        if data:
+            files[f"p{i}"] = data
+    if len(files) >= 2:
+        media = [{"type": "photo", "media": f"attach://{k}"} for k in files]
+        if tg_files("sendMediaGroup", {"chat_id": chat, "media": json.dumps(media)}, files).get("ok"):
+            return
+    if len(files) == 1:
+        k = next(iter(files))
+        if tg_files("sendPhoto", {"chat_id": chat}, {"photo": files[k]}).get("ok"):
+            return
+    # 2) запасной вариант — по ссылкам
+    if len(urls) >= 2 and tg("sendMediaGroup", chat_id=chat,
+                             media=[{"type": "photo", "media": u} for u in urls]).get("ok"):
+        return
+    tg("sendPhoto", chat_id=chat, photo=urls[0])
+
+
 def post_to_channel(cfg, o, seller_phone, card_url, dup_of):
     chat = os.environ.get("TG_CHAT_ID")
     if not chat and not DRY:
         log("  нет TG_CHAT_ID — пропускаю отправку")
         return
-    photos = o.get("photos")[:10]
-    if len(photos) >= 2:
-        r = tg("sendMediaGroup", chat_id=chat, media=[{"type": "photo", "media": u} for u in photos])
-        if not r.get("ok"):
-            photos = photos[:1]
-    if len(photos) == 1:
-        tg("sendPhoto", chat_id=chat, photo=photos[0])
+    send_photos(chat, o.get("photos") or [])
 
     price = price_str(o)
     lines = [f'<b>#к{o["num"]}</b>  🏠 {e(params_line(o) or o["title"])}']
