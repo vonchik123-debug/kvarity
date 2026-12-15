@@ -225,6 +225,18 @@ def price_usd(o):
     return v
 
 
+def to_usd_text(v):
+    """«48 000 грн» -> «1 100 $» в любом тексте параметра."""
+    def rep(m):
+        try:
+            n = float(re.sub(r"[^\d.]", "", m.group(1).replace(",", ".")))
+        except ValueError:
+            return m.group(0)
+        usd = n / RATES["USD"]
+        return f"{fmt_price(round(usd / 10) * 10 if usd >= 100 else round(usd))} $"
+    return re.sub(r"(\d[\d\s.,]*)\s*(?:грн|uah|₴)\.?", rep, str(v), flags=re.I)
+
+
 def price_str(o):
     p = price_usd(o)
     return f"{fmt_price(p)} $" if p else "Цена по запросу"
@@ -592,8 +604,8 @@ def page_shell(cfg, title, body, desc="", image=""):
 def build_card(cfg, o):
     price = price_str(o)
     imgs = "".join(f'<img src="{e(u)}" loading="lazy" referrerpolicy="no-referrer" alt="">' for u in o.get("photos") or [])
-    rows = "".join(f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in (o.get("params") or {}).items())
-    desc = hide_contacts(o.get("description") or "")
+    rows = "".join(f"<tr><td>{e(k)}</td><td>{e(to_usd_text(v))}</td></tr>" for k, v in (o.get("params") or {}).items())
+    desc = to_usd_text(hide_contacts(o.get("description") or ""))
     body = f"""
 {f'<div class="gal">{imgs}</div>' if imgs else ''}
 <span class="num">Объект №{o["num"]}</span>
@@ -684,6 +696,10 @@ def build_site(cfg, db):
     (DOCS / "o").mkdir(parents=True, exist_ok=True)
     (DOCS / ".nojekyll").write_text("")
     objs = [o for o in db["objects"].values() if floor_ok(cfg, o)]
+    keep = {f'{o["num"]}.html' for o in objs}
+    for f in (DOCS / "o").glob("*.html"):  # убираем старые/отфильтрованные страницы
+        if f.name not in keep:
+            f.unlink()
     for o in objs:
         (DOCS / "o" / f'{o["num"]}.html').write_text(build_card(cfg, o), "utf-8")
     (DOCS / "index.html").write_text(build_index(cfg, objs), "utf-8")
