@@ -162,6 +162,39 @@ def fmt_price(v):
 
 
 CUR = {"USD": "$", "UAH": "грн", "EUR": "€", "$": "$", "грн": "грн", "€": "€"}
+RATES = {"USD": 41.5, "EUR": 45.0}  # запасной курс, обновляется с НБУ при каждом запуске
+
+
+def load_rates(db):
+    try:
+        for r in json.loads(fetch("https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json")):
+            if r.get("cc") in ("USD", "EUR"):
+                RATES[r["cc"]] = float(r["rate"])
+        db["rates"] = dict(RATES)
+    except Exception as ex:  # noqa
+        log(f"курс НБУ не получен ({ex}), беру прошлый")
+        RATES.update(db.get("rates") or {})
+
+
+def price_usd(o):
+    """Цена в долларах (гривны и евро переводятся по курсу НБУ)."""
+    try:
+        v = float(str(o.get("price")).replace(" ", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    if v <= 0:
+        return None
+    cur = (o.get("currency") or "").upper()
+    if cur in ("UAH", "ГРН"):
+        return round(v / RATES["USD"] / 100) * 100
+    if cur in ("EUR", "€"):
+        return round(v * RATES["EUR"] / RATES["USD"] / 100) * 100
+    return v
+
+
+def price_str(o):
+    p = price_usd(o)
+    return f"{fmt_price(p)} $" if p else "Цена по запросу"
 
 
 # --------------------------------------------------------- разбор страниц
@@ -379,11 +412,18 @@ def params_line(o):
             v = str(v)
             parts.append(v if "м" in v else v + " м²")
             break
+    fl, tot = None, building_floors(o)
     for k, v in p.items():
-        if re.search(r"этаж|поверх", k, re.I) and "поверховість" not in k.lower() and "этажность" not in k.lower():
-            v = str(v)
-            parts.append(v + " эт." if "эт" not in v else v)
+        if re.search(r"этаж|поверх", k, re.I) and not re.search(r"поверховість|этажность|этажей|поверхів", k, re.I):
+            m = re.search(r"\d{1,2}", str(v))
+            fl = m.group(0) if m else None
             break
+    if fl and tot:
+        parts.append(f"{fl}/{tot} эт.")
+    elif fl:
+        parts.append(f"{fl} эт.")
+    elif tot:
+        parts.append(f"дом {tot} эт.")
     return ", ".join(parts)
 
 
@@ -400,9 +440,9 @@ def post_to_channel(cfg, o, seller_phone, card_url, dup_of):
     if len(photos) == 1:
         tg("sendPhoto", chat_id=chat, photo=photos[0])
 
-    price = f'{fmt_price(o.get("price"))} {CUR.get(o.get("currency"), o.get("currency") or "")}'.strip()
+    price = price_str(o)
     lines = [f'<b>#к{o["num"]}</b>  🏠 {e(params_line(o) or o["title"])}']
-    if o.get("price"):
+    if price_usd(o):
         lines.append(f"💰 <b>{e(price)}</b>")
     if o.get("address"):
         lines.append(f'📍 {e(o["address"])}')
@@ -414,6 +454,8 @@ def post_to_channel(cfg, o, seller_phone, card_url, dup_of):
         lines.append("☎️ Телефон продавца — в оригинале объявления (кнопка «Показать телефон»)")
     lines.append(f'🔗 Оригинал ({e(o["source_name"])}): {e(o["url"])}')
     lines.append(f"👤 Ссылка для клиента:\n<code>{e(card_url)}</code>")
+    if cfg.get("min_building_floors", 9) and building_floors(o) is None:
+        lines.append("ℹ️ Этажность дома не указана — проверьте")
     if dup_of:
         lines.append(f"⚠️ Возможно, та же квартира, что и #к{dup_of}")
     desc = o.get("description") or ""
@@ -476,7 +518,7 @@ def page_shell(cfg, title, body, desc="", image=""):
 
 
 def build_card(cfg, o):
-    price = f'{fmt_price(o.get("price"))} {CUR.get(o.get("currency"), o.get("currency") or "")}'.strip() if o.get("price") else "Цена по запросу"
+    price = price_str(o)
     imgs = "".join(f'<img src="{e(u)}" loading="lazy" referrerpolicy="no-referrer" alt="">' for u in o.get("photos") or [])
     rows = "".join(f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in (o.get("params") or {}).items())
     desc = hide_contacts(o.get("description") or "")
@@ -495,6 +537,36 @@ def build_card(cfg, o):
     return page_shell(cfg, title, body, desc, (o.get("photos") or [""])[0])
 
 
+def building_floors(o):
+    """Сколько этажей в доме (None, если неизвестно)."""
+    p = o.get("params") or {}
+    for k, v in p.items():
+        if re.search(r"поверховість|этажность|этажей|поверхів|floors", k, re.I):
+            m = re.search(r"\d{1,2}", str(v))
+            if m:
+                return int(m.group(0))
+    for k, v in p.items():
+        if re.search(r"этаж|поверх", k, re.I):
+            m = re.search(r"\d{1,2}\s*(?:/|из|з)\s*(\d{1,2})", str(v))
+            if m:
+                return int(m.group(1))
+    text = f'{o.get("title", "")}\n{o.get("description", "")}'
+    m = re.search(r"\b\d{1,2}\s*/\s*(\d{1,2})\b", text) or \
+        re.search(r"(?:эт|пов)\w*\.?\s*\d{1,2}\s*(?:/|из|з)\s*(\d{1,2})", text, re.I) or \
+        re.search(r"\b(\d{1,2})\s*-?\s*(?:ти|ми|х|и|ох|ех)?\s*(?:этажн|поверхов)", text, re.I)
+    if m and 1 <= int(m.group(1)) <= 40:
+        return int(m.group(1))
+    return None
+
+
+def floor_ok(cfg, o):
+    need = int(cfg.get("min_building_floors", 9) or 0)
+    if not need:
+        return True
+    f = building_floors(o)
+    return f is None or f >= need
+
+
 def rooms_of(o):
     for k, v in (o.get("params") or {}).items():
         if re.search(r"комнат|кімнат", k, re.I):
@@ -509,7 +581,7 @@ def build_index(cfg, objs):
     for o in sorted(objs, key=lambda x: -x["num"]):
         items.append({
             "n": o["num"], "t": params_line(o) or o["title"][:60], "a": o.get("address", ""),
-            "p": o.get("price"), "c": CUR.get(o.get("currency"), o.get("currency") or ""),
+            "p": price_usd(o), "c": "$",
             "i": (o.get("photos") or [""])[0],
             "r": rooms_of(o),
         })
@@ -519,7 +591,7 @@ def build_index(cfg, objs):
 {contact_block(cfg, None)}
 <div class="filters">
 <select id="r"><option value="">Комнат: все</option><option>1</option><option>2</option><option>3</option><option value="4">4+</option></select>
-<input id="mx" type="number" inputmode="numeric" placeholder="Цена до">
+<input id="mx" type="number" inputmode="numeric" placeholder="Цена до, $">
 <input id="q" placeholder="Поиск: №, улица…">
 </div>
 <div class="grid" id="g"></div>
@@ -539,7 +611,7 @@ g.innerHTML=D.filter(o=>(!rv||(rv==='4'?+o.r>=4:o.r===rv))&&(!m||!o.p||+o.p<=m)&
 def build_site(cfg, db):
     (DOCS / "o").mkdir(parents=True, exist_ok=True)
     (DOCS / ".nojekyll").write_text("")
-    objs = list(db["objects"].values())
+    objs = [o for o in db["objects"].values() if floor_ok(cfg, o)]
     for o in objs:
         (DOCS / "o" / f'{o["num"]}.html').write_text(build_card(cfg, o), "utf-8")
     (DOCS / "index.html").write_text(build_index(cfg, objs), "utf-8")
@@ -564,12 +636,10 @@ def signature(o):
     p = o.get("params") or {}
     area = next((v for k, v in p.items() if "площ" in k.lower()), "")
     area = re.search(r"\d+", str(area))
-    if not area or not o.get("price"):
+    p = price_usd(o)
+    if not area or not p:
         return None
-    try:
-        return f'{area.group(0)}|{int(float(o["price"]))}'
-    except (TypeError, ValueError):
-        return None
+    return f'{area.group(0)}|{int(p)}'
 
 
 def main():
@@ -578,6 +648,7 @@ def main():
         sys.exit("Нет config.json")
     db = load_json(DATA_FILE, {"next_num": 1, "objects": {}, "warned": ""})
     base = site_url(cfg)
+    load_rates(db)
 
     if SITE_ONLY:
         build_site(cfg, db)
@@ -618,7 +689,7 @@ def main():
             if new_total >= limit:
                 break
             key = listing_key(code, link)
-            if key in db["objects"]:
+            if key in db["objects"] or key in db.setdefault("skipped", []):
                 continue
             try:
                 page = fetch(link)
@@ -628,6 +699,11 @@ def main():
             d = parse_listing(code, link, page)
             if not d["title"]:
                 log(f"  {link}: не удалось разобрать")
+                continue
+            if not floor_ok(cfg, d):
+                log(f"  пропуск (дом {building_floors(d)} эт.): {d['title'][:60]}")
+                db["skipped"].append(key)
+                db["skipped"] = db["skipped"][-5000:]
                 continue
             num = db["next_num"]
             db["next_num"] += 1
