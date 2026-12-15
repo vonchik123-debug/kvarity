@@ -47,6 +47,8 @@ SOURCES = {
                     r'href="((?:https://dom\.ria\.com)?/(?:uk/|ru/)?realty-[^"?#]+?\.html)'),
     "rieltor.ua": ("rieltor", "Rieltor.ua", "https://rieltor.ua",
                    r'href="((?:https://rieltor\.ua)?/flats-sale/view/\d+/?)'),
+    "m2bomber.com": ("m2b", "M2bomber", "https://ua.m2bomber.com",
+                     r'href="((?:https://ua\.m2bomber\.com)?/obj/\d+/view/[^"?#]+)'),
     "lun.ua": ("lun", "LUN", "https://lun.ua",
                r'href="((?:https://lun\.ua)?/(?:uk/|ru/)?[^"?#]*?\d{6,}[^"?#]*)'),
 }
@@ -323,6 +325,10 @@ def parse_listing(src_code, url, page):
             d["address"] = ", ".join(x for x in [
                 (loc.get("cityName") or ""), (loc.get("districtName") or "")] if x)
             d["seller_name"] = ((ad.get("user") or {}).get("name") or "")
+            for src in (ad, ad.get("user") or {}):
+                if isinstance(src.get("isBusiness"), bool):
+                    d["is_business"] = src["isBusiness"]
+                    break
 
     # 2) Общие данные: Open Graph + JSON-LD (есть почти на всех сайтах)
     mt = meta_tags(page)
@@ -388,6 +394,15 @@ def parse_listing(src_code, url, page):
             re.search(r"(?:эт|пов)\w*\.?\s*(\d{1,2})\s*(?:/|из|з)\s*(\d{1,2})", text, re.I)
         if m:
             d["params"]["Этаж"] = f"{m.group(1)} из {m.group(2)}"
+    body_text = strip_tags(re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", page, flags=re.S | re.I))[:20000]
+    if not re.search(r"этаж|поверх", " ".join(d["params"].keys()), re.I):
+        m = re.search(r"(?:поверх|этаж)\w*\s*:?\s*(\d{1,2})\s*(?:/|из|з)\s*(\d{1,2})", body_text, re.I)
+        if m:
+            d["params"]["Этаж"] = f"{m.group(1)} из {m.group(2)}"
+    if d["price"] is None and src_code == "m2b":
+        m = re.search(r"(\d{1,3}(?:[ \u00a0]\d{3})+|\d{4,7})\s*\$", body_text)
+        if m:
+            d["price"], d["currency"] = re.sub(r"\D", "", m.group(1)), "USD"
     if d["price"] is None:
         m = re.search(r"(\d[\d\s]{3,9})\s*(\$|usd|у\.?\s?е|грн|€)", text, re.I)
         if m:
@@ -400,7 +415,41 @@ def parse_listing(src_code, url, page):
     return d
 
 
+OWNER_RE = re.compile(r"від власника|от собственника|от хозяина|від господаря|власник|собственник|хозяин|без комісі|без комисси|без посредник|без посередник", re.I)
+AGENT_RE = re.compile(r"від агентства|от агентства|агентств|агенция|рі[еє]лтор|риелтор|риэлтор|посредник|посередник|комісія|комиссия|\bАН\b|послуги агент|услуги агент", re.I)
+
+
+def card_label(chunk):
+    """Метка продавца в карточке поисковой выдачи (m2bomber и др.)."""
+    t = strip_tags(chunk)[:1500]
+    if re.search(r"від агентства|от агентства|агентство", t, re.I):
+        return "agent"
+    if re.search(r"від власника|от собственника|власник|собственник", t, re.I):
+        return "owner"
+    return None
+
+
+def seller_kind(d, label):
+    """agent / owner / None + откуда взято."""
+    if d.get("is_business") is True:
+        return "agent", "OLX: бизнес-аккаунт"
+    if label:
+        return label, "метка на сайте"
+    text = f'{d.get("title", "")}\n{d.get("description", "")}'
+    a, o = AGENT_RE.search(text), OWNER_RE.search(text)
+    if a and not re.search(r"без (?:комісі|комисси|посредник|посередник)", text, re.I):
+        return "agent", f"в тексте: «{a.group(0)}»"
+    if o:
+        return "owner", f"в тексте: «{o.group(0)}»"
+    if d.get("is_business") is False:
+        return "owner", "OLX: частное лицо"
+    return None, ""
+
+
 def listing_key(src_code, url):
+    m = re.search(r"/obj/(\d+)/", url)
+    if m:
+        return f"{src_code}:{m.group(1)}"
     m = re.search(r"-ID([A-Za-z0-9]+)\.html", url)
     if m:
         return f"{src_code}:{m.group(1)}"
@@ -412,7 +461,7 @@ def find_links(page, pattern, base):
     out = []
     for h in re.findall(pattern, page):
         u = h if h.startswith("http") else base + h
-        u = u.replace("://m.olx.ua", "://www.olx.ua")
+        u = u.replace("://m.olx.ua", "://www.olx.ua").replace("://m2bomber.com", "://ua.m2bomber.com")
         if u not in out:
             out.append(u)
     return out
@@ -532,10 +581,18 @@ def post_to_channel(cfg, o, seller_phone, card_url, dup_of):
         lines.append(f'📍 {e(o["address"])}')
     lines.append(f'<i>{e(o["title"])}</i>')
     lines.append("")
+    sk = o.get("seller_kind")
+    if sk == "owner":
+        lines.append(f'👤 Продаёт: <b>ВЛАДЕЛЕЦ</b> ({e(o.get("seller_why"))})')
+    elif sk == "agent":
+        lines.append(f'🏢 Продаёт: <b>РИЕЛТОР / агентство</b> ({e(o.get("seller_why"))})')
+    else:
+        lines.append("❔ Кто продаёт — не указано")
     if seller_phone:
         lines.append(f'☎️ Продавец: <code>{e(seller_phone)}</code>' + (f' ({e(o.get("seller_name"))})' if o.get("seller_name") else ""))
     else:
-        lines.append("☎️ Телефон продавца — в оригинале объявления (кнопка «Показать телефон»)")
+        lines.append("☎️ Телефон продавца — в оригинале объявления (кнопка «Показать телефон»)"
+                     if o.get("source") != "m2b" else "☎️ Телефон продавца — на странице M2bomber (нужен вход)")
     lines.append(f'🔗 Оригинал ({e(o["source_name"])}): {e(o["url"])}')
     lines.append(f"👤 Ссылка для клиента:\n<code>{e(card_url)}</code>")
     if cfg.get("min_building_floors", 9) and building_floors(o) is None:
@@ -756,7 +813,7 @@ def main():
         code, name, base_url, pattern = info
         pattern = s.get("link_regex") or pattern
         log(f"\n== {name}: {url}")
-        links = []
+        links, labels = [], {}
         for n in range(1, int(s.get("pages", cfg.get("pages", 2))) + 1):
             try:
                 page = fetch(with_page(url, n))
@@ -764,6 +821,12 @@ def main():
                 log(f"  ошибка: {ex}")
                 break
             found = [u for u in find_links(page, pattern, base_url) if u not in links]
+            hrefs = [(m.start(), m.group(1)) for m in re.finditer(pattern, page)]
+            for i, (pos, h) in enumerate(hrefs):
+                u = (h if h.startswith("http") else base_url + h).replace("://m.olx.ua", "://www.olx.ua")
+                end = hrefs[i + 1][0] if i + 1 < len(hrefs) else pos + 3000
+                if u not in labels:
+                    labels[u] = card_label(page[pos:end])
             log(f"  стр. {n}: ссылок {len(found)}")
             if not found:
                 break
@@ -785,6 +848,7 @@ def main():
                 log(f"  {link}: {ex}")
                 continue
             d = parse_listing(code, link, page)
+            d["seller_kind"], d["seller_why"] = seller_kind(d, labels.get(link))
             if not d["title"]:
                 log(f"  {link}: не удалось разобрать")
                 continue
@@ -798,7 +862,8 @@ def main():
             o = {"num": num, "key": key, "source": code, "source_name": name, "url": link,
                  "added": now_iso(), "title": d["title"], "description": d["description"],
                  "price": d["price"], "currency": d["currency"], "photos": d["photos"],
-                 "params": d["params"], "address": d["address"], "seller_name": d["seller_name"]}
+                 "params": d["params"], "address": d["address"], "seller_name": d["seller_name"],
+                 "seller_kind": d["seller_kind"], "seller_why": d["seller_why"]}
             # телефон продавца НЕ сохраняем в файл (репозиторий публичный) — только в Telegram
             sig = signature(o)
             dup = sigs.get(sig) if sig else None
