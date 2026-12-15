@@ -5,9 +5,7 @@
  "max_new_per_run": 25,
  "pages": 2,
  "searches": [
-  {"url": "https://www.olx.ua/uk/nedvizhimost/kvartiry/prodazha-kvartir/dnepr/?search%5Bdistrict_id%5D=123&search%5Border%5D=created_at:desc&currency=UAH"},
-  {"url": "https://dom.ria.com/ru/search?excludeSold=1&category=1&realty_type=2&operation=1&state_id=11&price_cur=1&wo_dupl=1&sort=created_at&firstIteraction=false&city_ids=11&limit=20&market=3&type=list&client=searchV2&d_id=15167&ch=242_239,247_252"},
-  {"url": "https://lun.ua/sale/dnipro/flats?sub_geo_id=10026558&sort=insert_time"},
-  {"url": "https://rieltor.ua/dnepr/flats-sale/%D0%9D%D0%BE%D0%B2%D0%BE%D0%BA%D0%BE%D0%B4%D0%B0%D1%86%D1%8C%D0%BA%D0%B8%D0%B9-d68/?radius=0&sort=-default"}
+  {"url": "https://www.olx.ua/uk/nedvizhimost/kvartiry/prodazha-kvartir/dnepr/?search%5Bdistrict_id%5D=123&search%5Border%5D=created_at:desc&currency=USD"},
+  {"url": "https://ua.m2bomber.com/flat-sell/novokodackii-raion-5-1017310"}
  ]
 }
